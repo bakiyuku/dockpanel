@@ -50,6 +50,20 @@ fn is_selinux_enabled_at(enforce_path: &Path) -> bool {
     enforce_path.exists()
 }
 
+/// Bind-mount option suffix for shared container data volumes on SELinux hosts.
+///
+/// Returns `":z"` (lowercase — shared `container_file_t` label) when SELinux is
+/// active (Enforcing or Permissive), and `""` otherwise. Never returns `":Z"`
+/// (uppercase private MCS label), which would lock out sibling containers or
+/// host tooling sharing a volume tree.
+pub fn selinux_shared_bind_suffix() -> &'static str {
+    selinux_shared_bind_suffix_for(is_selinux_enabled())
+}
+
+fn selinux_shared_bind_suffix_for(selinux_enabled: bool) -> &'static str {
+    if selinux_enabled { ":z" } else { "" }
+}
+
 /// Async SELinux check combining the fast `/sys/fs/selinux/enforce` probe with
 /// a `selinuxenabled` binary fallback.
 async fn selinux_active() -> bool {
@@ -538,6 +552,13 @@ mod tests {
         assert!(is_selinux_enabled_at(&enforce));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selinux_shared_bind_suffix_uses_lowercase_z_only_when_enabled() {
+        assert_eq!(selinux_shared_bind_suffix_for(true), ":z");
+        assert_eq!(selinux_shared_bind_suffix_for(false), "");
+        assert_ne!(selinux_shared_bind_suffix_for(true), ":Z");
     }
 
     #[test]

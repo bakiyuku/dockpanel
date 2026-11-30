@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed: EL10 SELinux agent socket, ACME webroot, Docker bind mounts, and PowerDNS RPM sandbox path
+
+- **SELinux agent socket, ACME webroot, and container data contexts.** `setup.sh`, `update.sh`, and `install-agent.sh`
+  now apply SELinux configuration whenever SELinux is active (`Enforcing` or `Permissive`), best-effort install
+  `policycoreutils-python-utils` and `checkpolicy` on RPM hosts when needed, set persistent `fcontext` rules +
+  `restorecon -RF` on `/run/dockpanel(/.*)?` (`httpd_var_run_t`), `/var/www/acme(/.*)?` (`httpd_sys_content_t`, mode
+  `0755`), and `/var/lib/dockpanel/apps(/.*)?` (`container_file_t`), and compile/install a minimal `dockpanel-agent`
+  SELinux module permitting `httpd_t` to connect to the agent Unix socket. `dockpanel-agent.service`'s `ExecStartPost`
+  restores the socket context with `restorecon`.
+- **Docker bind mounts and Roundcube SQLite DB on SELinux.** Added `services::host_env::selinux_shared_bind_suffix()`
+  returning lowercase `":z"` (shared label, never private `":Z"`) when SELinux is active, applied to host bind mounts
+  in `docker_apps.rs` (`deploy_app`, `migrate_unmounted_volumes`), `git_build.rs`, and `routes/mail.rs`
+  (`webmail_install`). `webmail_install` also chowns Roundcube's SQLite DB directory to `33:33` (`www-data`) and labels
+  it `container_file_t`.
+- **RPM PowerDNS sandbox path.** `dockpanel-agent.service` now includes optional `-/etc/pdns` alongside `-/etc/powerdns`
+  in `ReadWritePaths=`.
+
 ### Fixed: EL10 Postfix LMDB maps, SELinux mail contexts, and cross-distro SMTP relay
 
 - **Postfix map type and submission chroot on EL10.** Postfix on EL10 dropped Berkeley DB (`hash:`) in favour of

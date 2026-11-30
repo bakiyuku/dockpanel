@@ -1777,14 +1777,31 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
     if let Err(e) = std::fs::create_dir_all(&webmail_db) {
         tracing::warn!("Could not create {webmail_db} for webmail: {e}");
     }
+    // Roundcube's Apache image runs httpd as uid/gid 33 (www-data), which needs
+    // write access to the SQLite database directory, and SELinux hosts require
+    // container_file_t labelling plus the shared :z bind option.
+    match safe_command("chown")
+        .args(["-R", "33:33", &webmail_db])
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => tracing::warn!(
+            "Could not chown {webmail_db} to 33:33 for webmail: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => tracing::warn!("Could not chown {webmail_db} to 33:33 for webmail: {e}"),
+    }
+    crate::services::host_env::selinux_label_path(&webmail_db, "container_file_t").await;
 
+    let webmail_bind_suffix = crate::services::host_env::selinux_shared_bind_suffix();
     let panel_host = panel_server_name();
     let mut args: Vec<String> = vec![
         "run".into(), "-d".into(),
         "--name".into(), "dockpanel-roundcube".into(),
         "--restart".into(), "unless-stopped".into(),
         "-p".into(), format!("127.0.0.1:{port}:80"),
-        "-v".into(), format!("{webmail_db}:/var/roundcube/db"),
+        "-v".into(), format!("{webmail_db}:/var/roundcube/db{webmail_bind_suffix}"),
         "-e".into(), format!("ROUNDCUBEMAIL_DEFAULT_HOST=ssl://{domain}"),
         "-e".into(), "ROUNDCUBEMAIL_DEFAULT_PORT=993".into(),
         "-e".into(), format!("ROUNDCUBEMAIL_SMTP_SERVER=tls://{domain}"),

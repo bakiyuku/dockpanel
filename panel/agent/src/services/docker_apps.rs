@@ -4130,7 +4130,8 @@ pub async fn deploy_app(
                 ),
             }
         }
-        binds.push(format!("{resolved_str}:{vol}"));
+        let bind_suffix = crate::services::host_env::selinux_shared_bind_suffix();
+        binds.push(format!("{resolved_str}:{vol}{bind_suffix}"));
     }
 
     // NOTE: the one-click catalogue deliberately never mounts the host Docker
@@ -4845,7 +4846,8 @@ pub(crate) async fn migrate_unmounted_volumes(
                 ),
             }
         }
-        binds.push(format!("{resolved_str}:{vol}"));
+        let bind_suffix = crate::services::host_env::selinux_shared_bind_suffix();
+        binds.push(format!("{resolved_str}:{vol}{bind_suffix}"));
         migrated.push((*vol).to_string());
         tracing::info!("Migrated {name}{vol} onto {resolved_str} — it now survives recreates");
     }

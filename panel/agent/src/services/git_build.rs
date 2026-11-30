@@ -975,7 +975,8 @@ async fn build_fresh_volume_binds(
                  unable to write its data directory."
             );
         }
-        binds.push(format!("{resolved_str}:{vol}"));
+        let bind_suffix = crate::services::host_env::selinux_shared_bind_suffix();
+        binds.push(format!("{resolved_str}:{vol}{bind_suffix}"));
     }
     Ok(binds)
 }
