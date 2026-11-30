@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed: EL10 PowerDNS config/SELinux/schema paths and PHP/Laravel/WordPress ownership, FPM ACLs, and SELinux contexts
+
+- **PowerDNS on RPM/EL10 (`service_installer.rs`, `host_env.rs`).** PowerDNS on RPM distros reads
+  `/etc/pdns/pdns.conf` rather than `/etc/powerdns/pdns.conf`. Added `pdns_conf_dir()` keyed strictly on
+  `pkg::manager() == PkgMgr::Rpm` (never on directory existence, since `ReadWritePaths` pre-creates `-/etc/pdns` on
+  Debian too), restored SELinux contexts on the installed `pdns.conf`, cleaned up both `/etc/powerdns/pdns.conf` and
+  `/etc/pdns/pdns.conf` on uninstall, labelled `/var/lib/powerdns` via shared
+  `host_env::selinux_label_path_with_fallback` (`pdns_var_lib_t`, falling back to `named_cache_t`), and probed all
+  three distro PostgreSQL schema locations (`pdns-backend-pgsql`, `pdns`, `pdns-backend-postgresql`).
+- **PHP, Laravel, and WordPress sites on EL10 (`host_env.rs`, `cms.rs`, `routes/nginx.rs`, `deploy.rs`,
+  `wordpress.rs`, `routes/php.rs`, `service_installer.rs`, `scripts/setup.sh`).** Replaced hardcoded `www-data`
+  ownership across CMS installs, site creation, `.env` writes, FastCGI caches, Git deploys, and WordPress
+  install/update/rollback/health checks with `host_env::php_fpm_owner()` and `host_env::nginx_owner()`; added shared
+  `host_env::label_php_writable_dirs()` to label existing `storage`, `bootstrap/cache`, `database`, and `wp-content`
+  directories as `httpd_sys_rw_content_t` under SELinux; and extracted a shared `php::ensure_fpm_nginx_acl()` helper
+  (mirrored in `scripts/setup.sh`) so both stock RPM `/etc/php-fpm.d/www.conf` and Remi SCL pools grant `nginx`
+  socket ACL access (`listen.acl_users = apache,nginx`).
+
 ### Fixed: EL10 SELinux agent socket, ACME webroot, Docker bind mounts, and PowerDNS RPM sandbox path
 
 - **SELinux agent socket, ACME webroot, and container data contexts.** `setup.sh`, `update.sh`, and `install-agent.sh`

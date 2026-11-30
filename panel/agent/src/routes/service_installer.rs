@@ -229,12 +229,18 @@ async fn install_php() -> Result<Json<serde_json::Value>, ApiErr> {
         tracing::info!("PHP extensions with no candidate here, skipped: {}", skipped.join(" "));
     }
 
+    if pkg::manager().await == pkg::PkgMgr::Rpm {
+        if let Err(e) = crate::routes::php::ensure_fpm_nginx_acl("/etc/php-fpm.d/www.conf").await {
+            tracing::warn!("PHP-FPM nginx socket ACL patch failed: {e}");
+        }
+    }
+
     // The UNIT name is a separate translation from the PACKAGE name — on the
     // RHEL family the package set is unversioned and so is the unit, so
     // enabling `php8.3-fpm` there would enable nothing at all.
     let unit = pkg::service_name(&format!("php{version}-fpm")).await;
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["enable", &unit]).output()).await;
-    let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["start", &unit]).output()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["restart", &unit]).output()).await;
 
     tracing::info!("PHP {version} installed (unit {unit})");
     Ok(ok(&format!("PHP {version} with FPM installed and started")))
@@ -549,10 +555,30 @@ async fn pdns_failure_detail() -> String {
         .unwrap_or_else(|| "check `journalctl -u pdns` for details".to_string())
 }
 
-/// Write `/etc/powerdns/pdns.conf` through the unsandboxed escape hatch.
+/// Pure distro-family mapping for PowerDNS's configuration directory.
 ///
-/// `/etc/powerdns` is in the agent unit's `ReadWritePaths`, and systemd creates
-/// it at unit start — but `apt-get purge pdns-server` (see the uninstaller)
+/// Keyed strictly on the package manager family — never on whether `/etc/pdns`
+/// exists on disk, because `agent_unit::heal_agent_unit()` and `setup.sh`
+/// pre-create every `ReadWritePaths` directory (including `-/etc/pdns`) on
+/// Debian/Ubuntu hosts too.
+fn pdns_conf_dir_for(is_rpm: bool) -> &'static str {
+    if is_rpm {
+        "/etc/pdns"
+    } else {
+        "/etc/powerdns"
+    }
+}
+
+async fn pdns_conf_dir() -> &'static str {
+    pdns_conf_dir_for(crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm)
+}
+
+/// Write `{conf_dir}/pdns.conf` (`/etc/pdns/pdns.conf` on RPM,
+/// `/etc/powerdns/pdns.conf` on Debian/Ubuntu) through the unsandboxed escape
+/// hatch.
+///
+/// Both directories are in the agent unit's `ReadWritePaths`, and systemd
+/// creates them at unit start — but `apt-get purge pdns-server` / `dnf remove`
 /// deletes the directory, which detaches that bind mount for the remaining life
 /// of the agent process. A direct `tokio::fs::write` then fails EROFS on every
 /// reinstall until the agent restarts. Staging through `/var/lib/dockpanel` (a
@@ -587,11 +613,14 @@ async fn stage_and_install_pdns_conf(staged: &str, contents: &str) -> Result<(),
         f.flush().await.ok();
     }
 
+    let conf_dir = pdns_conf_dir().await;
+    let conf_path = format!("{conf_dir}/pdns.conf");
+
     let placed = tokio::time::timeout(
         Duration::from_secs(60),
         safe_command_unsandboxed("sh", &[])
             .args(["-c", &format!(
-                "mkdir -p /etc/powerdns && install -o root -g pdns -m 640 {staged} /etc/powerdns/pdns.conf"
+                "mkdir -p {conf_dir} && install -o root -g pdns -m 640 {staged} {conf_path}"
             )])
             .output(),
     ).await
@@ -604,6 +633,7 @@ async fn stage_and_install_pdns_conf(staged: &str, contents: &str) -> Result<(),
             "Failed to write pdns.conf: {}", stderr.trim().chars().take(300).collect::<String>()
         )));
     }
+    crate::services::host_env::selinux_restorecon(&[&conf_path]).await;
     Ok(())
 }
 
@@ -690,6 +720,11 @@ async fn install_powerdns(body: axum::body::Bytes) -> Result<Json<serde_json::Va
             let stderr = String::from_utf8_lossy(&sql_out.stderr);
             return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("PowerDNS SQLite setup failed: {}", stderr.chars().take(300).collect::<String>())));
         }
+        crate::services::host_env::selinux_label_path_with_fallback(
+            "/var/lib/powerdns",
+            &["pdns_var_lib_t", "named_cache_t"],
+        )
+        .await;
     } else {
         // Create the pdns database in the panel's PostgreSQL container + load schema.
         let db_exists = tokio::time::timeout(
@@ -711,9 +746,20 @@ async fn install_powerdns(body: axum::body::Bytes) -> Result<Json<serde_json::Va
                     .output()
             ).await;
 
-            // Load PowerDNS schema
-            let schema_path = "/usr/share/doc/pdns-backend-pgsql/schema.pgsql.sql";
-            if tokio::fs::metadata(schema_path).await.is_ok() {
+            // Load PowerDNS schema (probe both Debian and RPM doc paths)
+            const PGSQL_SCHEMA_CANDIDATES: &[&str] = &[
+                "/usr/share/doc/pdns-backend-pgsql/schema.pgsql.sql",
+                "/usr/share/doc/pdns/schema.pgsql.sql",
+                "/usr/share/doc/pdns-backend-postgresql/schema.pgsql.sql",
+            ];
+            let mut found_schema: Option<&str> = None;
+            for &candidate in PGSQL_SCHEMA_CANDIDATES {
+                if tokio::fs::metadata(candidate).await.is_ok() {
+                    found_schema = Some(candidate);
+                    break;
+                }
+            }
+            if let Some(schema_path) = found_schema {
                 // Use shell pipe to feed schema to psql
                 let _ = tokio::time::timeout(
                     Duration::from_secs(120),
@@ -721,6 +767,8 @@ async fn install_powerdns(body: axum::body::Bytes) -> Result<Json<serde_json::Va
                         .args(["-c", &format!("cat {} | docker exec -i dockpanel-postgres psql -U dockpanel -d pdns", schema_path)])
                         .output()
                 ).await;
+            } else {
+                tracing::warn!("PowerDNS PostgreSQL schema not found in any known location");
             }
         }
     }
@@ -1118,8 +1166,11 @@ async fn uninstall_powerdns() -> Result<Json<serde_json::Value>, ApiErr> {
             err(StatusCode::INTERNAL_SERVER_ERROR, &format!("PowerDNS uninstall failed: {e}"))
         })?;
 
-    // Remove config file (but keep the pdns database — user may want DNS records)
-    let _ = tokio::fs::remove_file("/etc/powerdns/pdns.conf").await;
+    // Remove config file on both Debian (/etc/powerdns) and RPM (/etc/pdns) layouts
+    // (keep the pdns database — user may want DNS records)
+    for conf in ["/etc/powerdns/pdns.conf", "/etc/pdns/pdns.conf"] {
+        let _ = tokio::fs::remove_file(conf).await;
+    }
 
     tracing::info!("PowerDNS uninstalled (database preserved)");
     Ok(ok("PowerDNS purged and config removed (database preserved)"))
@@ -1712,4 +1763,15 @@ async fn detect_available_php() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdns_conf_dir_for_tracks_pkg_manager_family() {
+        assert_eq!(pdns_conf_dir_for(true), "/etc/pdns");
+        assert_eq!(pdns_conf_dir_for(false), "/etc/powerdns");
+    }
 }

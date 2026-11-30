@@ -77,16 +77,9 @@ async fn selinux_active() -> bool {
         .unwrap_or(false)
 }
 
-/// Record a persistent SELinux `fcontext` rule for `path` (and everything
-/// underneath it) and apply it immediately with `restorecon -RF`, falling back
-/// to `chcon -R -t` if `semanage`/`restorecon` are unavailable.
-///
-/// No-op when SELinux is disabled (Debian/Ubuntu or `selinux=0`).
-pub async fn selinux_label_path(path: &str, fcontext_type: &str) {
-    if !selinux_active().await {
-        return;
-    }
-
+/// Ensure `semanage` is available on SELinux hosts (best-effort package install
+/// when missing).
+async fn ensure_semanage() {
     if safe_command("semanage")
         .arg("--help")
         .output()
@@ -96,16 +89,22 @@ pub async fn selinux_label_path(path: &str, fcontext_type: &str) {
     {
         let _ = crate::services::pkg::install_available(&["policycoreutils-python-utils"]).await;
     }
+}
 
+/// Try to apply one SELinux `fcontext_type` to `path` via `semanage fcontext`
+/// and `restorecon -RF`, falling back to `chcon -R -t`. Returns `true` when
+/// the type was accepted by the host policy and applied.
+async fn try_selinux_label_path(path: &str, fcontext_type: &str) -> bool {
     let spec = format!("{path}(/.*)?");
     let add_out = safe_command_unsandboxed("semanage", &[])
         .args(["fcontext", "-a", "-t", fcontext_type, &spec])
         .output()
         .await;
 
-    match add_out {
+    let fcontext_ok = match add_out {
         Ok(o) if o.status.success() => {
             tracing::info!("SELinux: {path} recorded as {fcontext_type}");
+            true
         }
         Ok(o) => {
             let add_err = String::from_utf8_lossy(&o.stderr);
@@ -118,40 +117,120 @@ pub async fn selinux_label_path(path: &str, fcontext_type: &str) {
             match mod_out {
                 Ok(mo) if mo.status.success() => {
                     tracing::info!("SELinux: {path} fcontext updated to {fcontext_type}");
+                    true
                 }
                 Ok(mo) => {
                     let mod_err = String::from_utf8_lossy(&mo.stderr);
                     tracing::warn!(
-                        "SELinux: could not set fcontext for {path} (-a: {}; -m: {})",
+                        "SELinux: could not set fcontext {fcontext_type} for {path} (-a: {}; -m: {})",
                         add_err.trim(),
                         mod_err.trim()
                     );
+                    false
                 }
                 Err(e) => {
                     tracing::warn!(
                         "SELinux: semanage -m unavailable ({e}) after -a failed ({})",
                         add_err.trim()
                     );
+                    false
                 }
             }
         }
         Err(e) => {
             tracing::warn!("SELinux: semanage unavailable ({e}) — falling back to chcon");
+            false
+        }
+    };
+
+    if fcontext_ok {
+        let restored = safe_command_unsandboxed("restorecon", &[])
+            .args(["-RF", path])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if restored {
+            return true;
         }
     }
 
-    let restored = safe_command_unsandboxed("restorecon", &[])
-        .args(["-RF", path])
+    safe_command_unsandboxed("chcon", &[])
+        .args(["-R", "-t", fcontext_type, path])
         .output()
         .await
         .map(|o| o.status.success())
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
 
-    if !restored {
-        let _ = safe_command_unsandboxed("chcon", &[])
-            .args(["-R", "-t", fcontext_type, path])
-            .output()
-            .await;
+/// Record a persistent SELinux `fcontext` rule for `path` (and everything
+/// underneath it) and apply it immediately with `restorecon -RF`, falling back
+/// to `chcon -R -t` if `semanage`/`restorecon` are unavailable.
+///
+/// No-op when SELinux is disabled (Debian/Ubuntu or `selinux=0`).
+pub async fn selinux_label_path(path: &str, fcontext_type: &str) {
+    selinux_label_path_with_fallback(path, &[fcontext_type]).await;
+}
+
+/// Try each SELinux `fcontext` type in `fcontext_types` in order until one is
+/// accepted by the host SELinux policy and applied to `path`.
+///
+/// Used when a service-specific type (e.g. `pdns_var_lib_t`) may be absent from
+/// a distro's policy and needs a policy-supported fallback (e.g. `named_cache_t`).
+/// No-op when SELinux is disabled or `fcontext_types` is empty.
+pub async fn selinux_label_path_with_fallback(path: &str, fcontext_types: &[&str]) {
+    if fcontext_types.is_empty() || !selinux_active().await {
+        return;
+    }
+
+    ensure_semanage().await;
+
+    for &fcontext_type in fcontext_types {
+        if try_selinux_label_path(path, fcontext_type).await {
+            return;
+        }
+    }
+}
+
+/// Standard PHP/CMS writable subdirectories relative to a site root that need
+/// `httpd_sys_rw_content_t` under SELinux so PHP-FPM / Nginx can write caches,
+/// logs, uploads, and SQLite databases without `EACCES`.
+const PHP_WRITABLE_SUBDIRS: &[&str] = &[
+    "storage",
+    "bootstrap/cache",
+    "database",
+    "wp-content",
+    "public/wp-content",
+];
+
+fn existing_php_writable_dirs(site_dir: &Path) -> Vec<PathBuf> {
+    PHP_WRITABLE_SUBDIRS
+        .iter()
+        .map(|sub| site_dir.join(sub))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// Label existing PHP/Laravel/WordPress writable subdirectories under
+/// `site_dir` with `httpd_sys_rw_content_t` when SELinux is active.
+///
+/// No-op when SELinux is disabled or none of the standard writable directories
+/// exist under `site_dir`.
+pub async fn label_php_writable_dirs(site_dir: &str) {
+    if !selinux_active().await {
+        return;
+    }
+
+    let dirs = existing_php_writable_dirs(Path::new(site_dir));
+    if dirs.is_empty() {
+        return;
+    }
+
+    ensure_semanage().await;
+
+    for dir in dirs {
+        let dir_str = dir.to_string_lossy();
+        let _ = try_selinux_label_path(&dir_str, "httpd_sys_rw_content_t").await;
     }
 }
 
@@ -246,7 +325,6 @@ fn group_exists(_name: &str) -> bool {
 ///
 /// Prefers `www-data` (Debian/Ubuntu), then `apache` (RHEL-family PHP-FPM
 /// default), then `nginx`.
-#[allow(dead_code)] // Shared helper consumed by follow-up PRs in the EL10 stack.
 pub fn php_fpm_owner() -> (&'static str, &'static str) {
     resolve_php_fpm_owner(user_exists)
 }
@@ -264,7 +342,6 @@ fn resolve_php_fpm_owner(has_user: impl Fn(&str) -> bool) -> (&'static str, &'st
 /// Resolve the `(user, group)` pair that runs Nginx workers on this host.
 ///
 /// Prefers `www-data` (Debian/Ubuntu), otherwise `nginx` (RHEL-family).
-#[allow(dead_code)] // Shared helper consumed by follow-up PRs in the EL10 stack.
 pub fn nginx_owner() -> (&'static str, &'static str) {
     resolve_nginx_owner(user_exists)
 }
@@ -600,6 +677,31 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(found, expected);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_php_writable_dirs_picks_only_existing_standard_subdirs() {
+        let root = std::env::temp_dir().join(format!(
+            "dockpanel-host-env-php-rw-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("storage")).unwrap();
+        std::fs::create_dir_all(root.join("bootstrap/cache")).unwrap();
+        std::fs::create_dir_all(root.join("public/wp-content")).unwrap();
+        // A regular file named `database` must not be treated as a directory.
+        std::fs::write(root.join("database"), "not-a-dir").unwrap();
+
+        let found = existing_php_writable_dirs(&root);
+        assert_eq!(
+            found,
+            vec![
+                root.join("storage"),
+                root.join("bootstrap/cache"),
+                root.join("public/wp-content"),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1951,7 +1951,13 @@ install_php() {
         # list is not the all-or-nothing hazard the apt side has to guard
         # against. Verified against a real dnf at s266.
         if run "Installing PHP (distro packages)" pkg_install php-fpm php-cli php-common php-mysqlnd php-pgsql php-xml php-mbstring php-curl php-zip php-gd; then
+            # Grant nginx socket ACL access on RPM php-fpm (default www.conf sets
+            # listen.acl_users = apache only, causing 502 Permission denied on Nginx).
+            if id nginx >/dev/null 2>&1 && [ -f /etc/php-fpm.d/www.conf ]; then
+                sed -i -E 's/^(listen\.acl_users[[:space:]]*=[[:space:]]*apache)[[:space:]]*$/\1,nginx/' /etc/php-fpm.d/www.conf
+            fi
             systemctl enable --now php-fpm > /dev/null 2>&1
+            systemctl restart php-fpm > /dev/null 2>&1 || true
             log "PHP installed with FPM"
             svc_ok "PHP $(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null) (FPM)"
         else
