@@ -1781,6 +1781,16 @@ NGINXEOF
         write_default_catchall "${BIND_IP:-}"
     fi
 
+    # Global nginx http-level version-disclosure hardening drop-in
+    if [ -d /etc/nginx/conf.d ]; then
+        cat > /etc/nginx/conf.d/00-dockpanel-hardening.conf << 'HARDENEOF'
+# Managed by DockPanel — hide server and runtime version headers
+server_tokens off;
+fastcgi_hide_header X-Powered-By;
+proxy_hide_header X-Powered-By;
+HARDENEOF
+    fi
+
     # Test and restart (full restart needed to release port bindings from removed default site)
     if nginx -t > /dev/null 2>&1; then
         systemctl restart nginx
@@ -1846,6 +1856,24 @@ cleanup_php_repo() {
           /etc/apt/sources.list.d/ondrej-ubuntu-php-*.sources \
           /etc/apt/sources.list.d/ondrej-ubuntu-php-*.list 2>/dev/null || true
     run "Refreshing package index" apt-get update -y || true
+}
+
+write_php_security_ini() {
+    local content=$'; Managed by DockPanel — suppress X-Powered-By PHP version header\nexpose_php = Off\n'
+    local d
+    for d in /etc/php/*/fpm/conf.d /etc/php/*/cli/conf.d /etc/opt/remi/php*/php.d; do
+        [ -d "$d" ] && [ -f "$(dirname "$d")/php.ini" ] || continue
+        printf '%s' "$content" > "${d}/99-dockpanel-security.ini"
+        chmod 644 "${d}/99-dockpanel-security.ini"
+    done
+    if [ -d /etc/php/mods-available ]; then
+        printf '%s' "$content" > /etc/php/mods-available/99-dockpanel-security.ini
+        chmod 644 /etc/php/mods-available/99-dockpanel-security.ini
+    fi
+    if [ -f /etc/php.ini ] && [ -d /etc/php.d ]; then
+        printf '%s' "$content" > /etc/php.d/99-dockpanel-security.ini
+        chmod 644 /etc/php.d/99-dockpanel-security.ini
+    fi
 }
 
 install_php() {
@@ -1914,7 +1942,9 @@ install_php() {
         fi
 
         if [ -n "$PHP_VER" ]; then
+            write_php_security_ini
             systemctl enable --now "php${PHP_VER}-fpm" > /dev/null 2>&1
+            systemctl reload "php${PHP_VER}-fpm" > /dev/null 2>&1 || true
             log "PHP ${PHP_VER} installed with FPM"
             svc_ok "PHP ${PHP_VER} (FPM)"
         else
@@ -1956,6 +1986,7 @@ install_php() {
             if id nginx >/dev/null 2>&1 && [ -f /etc/php-fpm.d/www.conf ]; then
                 sed -i -E 's/^(listen\.acl_users[[:space:]]*=[[:space:]]*apache)[[:space:]]*$/\1,nginx/' /etc/php-fpm.d/www.conf
             fi
+            write_php_security_ini
             systemctl enable --now php-fpm > /dev/null 2>&1
             systemctl restart php-fpm > /dev/null 2>&1 || true
             log "PHP installed with FPM"

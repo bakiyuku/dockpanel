@@ -289,16 +289,13 @@ full restore drill on the upgraded box brought the deleted post back.
 
 This section is the reason the rest of the page is worth reading.
 
-- **The mail server still refuses to install on the RHEL family.** Its packages
-  resolve, but the configuration half — Dovecot's layout, the OpenDKIM socket
-  directory, `/etc/dovecot/users` ownership — has never been driven there, and a
-  mail stack running with the wrong configuration reports itself healthy and
-  delivers nothing. Refusing is the honest state until it is driven.
-- **The remaining verticals above install are still apt-only evidence on the RPM
-  family.** Backups, git deploy, DNS and PHP pools have been driven end to end on
-  Debian/Ubuntu only. Optional-service *installation* is no longer in this list:
-  as of v2.40.0 Redis, Node.js, PowerDNS, the WAF, Cloudflare Tunnel, Composer,
-  Fail2Ban and PHP extensions were each installed from the panel on Rocky 9.8.
+- **The remaining verticals above install and mail are still apt-only evidence on
+  the RPM family.** Backups, git deploy, DNS and PHP pools have been driven end to
+  end on Debian/Ubuntu only. Optional-service *installation* and the **mail server**
+  (Postfix, Dovecot, OpenDKIM, Rspamd, Roundcube) are no longer in this list: Redis,
+  Node.js, PowerDNS, the WAF, Cloudflare Tunnel, Composer, Fail2Ban, the mail stack
+  and PHP extensions work from the panel on the RHEL family (only UFW refuses on
+  firewalld boxes by design).
 
 - **The webmail message list can render empty.** Login, delivery and IMAP all
   work, and the mailbox demonstrably holds mail, but a frame is navigated to the
@@ -325,11 +322,12 @@ This section is the reason the rest of the page is worth reading.
   branch, so the installer cannot provision Docker there, and no image is
   available to us to verify a fix against. Withdrawing the claim was the honest
   option; building and verifying real support is the open item.
-- **The RPM families are verified for install, not yet for the verticals.** The
-  four boxes were driven to a healthy panel — services up, `/api/health`
-  answering — and destroyed. Mail, backups, git deploy and the rest have been
-  driven on Debian and Ubuntu only, so anything package-manager-shaped in those
-  paths is still unproven on RPM. That is now the largest known blind spot.
+- **The RPM families are verified for install, optional-service installers, and
+  mail, not yet for the remaining verticals.** Install, optional services, and the
+  mail stack (Postfix, Dovecot, OpenDKIM, Rspamd, Roundcube) have been driven on
+  the RHEL family, while backups, git deploy and the rest have been driven end to
+  end on Debian and Ubuntu only, so anything package-manager-shaped in those
+  remaining paths is still unproven on RPM.
 
 ## The coverage ledger
 
@@ -351,7 +349,7 @@ have is marked not-driven rather than skipped quietly.
 | **A real SMTP send/receive between two domains, DKIM verified on delivery** | **found the installer had never completed** |
 | **Install on each RPM family we claim to support** | **found all four unable to install** — fixed in v2.37.0 |
 | **Reaching an RPM-family install from a browser, not from inside the box** | **found it unreachable and 502** — fixed in v2.38.0 |
-| Optional-service installers (Redis, Node.js, PowerDNS, mail, WAF) on the RPM family | not supported yet — the panel now says so explicitly |
+| Optional-service installers (Redis, Node.js, PowerDNS, mail, WAF) on the RPM family | pass — driven on Rocky 9.8 (UFW refuses on firewalld boxes by design) |
 | Rspamd scoring live mail at delivery | pass |
 | Webmail login | fixed and driven; **message list still open** |
 | Backup, and a restore that returns the site's content | pass — after two sessions of fixes |
@@ -404,7 +402,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-fifty-eight suites, **4866 assertions**, all green at the current commit:
+survivable. One-hundred-fifty-nine suites, **4886 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -566,6 +564,7 @@ survivable. One-hundred-fifty-eight suites, **4866 assertions**, all green at th
 | `el10-postfix-lmdb-smtp-pin-e2e.sh` | 27 |
 | `el10-selinux-agent-docker-pin-e2e.sh` | 29 |
 | `el10-pdns-php-laravel-pin-e2e.sh` | 21 |
+| `mail-smtps-dnsbl-hardening-pin-e2e.sh` | 20 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the

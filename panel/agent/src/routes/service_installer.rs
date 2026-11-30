@@ -235,6 +235,12 @@ async fn install_php() -> Result<Json<serde_json::Value>, ApiErr> {
         }
     }
 
+    crate::services::host_env::write_php_ini_dropin(
+        "99-dockpanel-security.ini",
+        "; Managed by DockPanel — suppress X-Powered-By PHP version header\nexpose_php = Off\n",
+    )
+    .await;
+
     // The UNIT name is a separate translation from the PACKAGE name — on the
     // RHEL family the package set is unversioned and so is the unit, so
     // enabling `php8.3-fpm` there would enable nothing at all.

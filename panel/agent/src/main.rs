@@ -94,6 +94,10 @@ async fn main() {
     // finish before the agent starts serving vhost writes of its own.
     services::nginx::retrofit_static_denies().await;
 
+    // Ensure global nginx http-level version-disclosure hardening drop-in is present
+    // on both panel hosts and remote fleet members.
+    services::nginx::ensure_hardening_conf().await;
+
     // Load auth token: prefer AGENT_TOKEN env var, then file, then generate new
     let token_path = format!("{CONFIG_DIR}/agent.token");
     let token = if let Ok(env_token) = std::env::var("AGENT_TOKEN") {
@@ -281,6 +285,11 @@ async fn main() {
     // s262's header fix reached no box at all until s270. No-op when webmail
     // was never installed.
     tokio::spawn(routes::mail::heal_webmail_nginx());
+
+    // Bring pre-existing DockPanel mail servers up to date with an active
+    // SMTPS (port 465) service in Postfix master.cf. No-op when Postfix is
+    // absent, unmanaged by DockPanel, or already has 465/submissions enabled.
+    tokio::spawn(routes::mail::heal_postfix_submissions());
 
     // Same shape, one file over: the agent's OWN unit is written only by an
     // installer, so the sandbox `install-agent.sh` never applied could not

@@ -528,7 +528,6 @@ pub fn write_php_ini_dropin_sync(filename: &str, content: &str) {
 
 /// Async sibling of [`write_php_ini_dropin_sync`] for async route/service
 /// callers.
-#[allow(dead_code)] // Shared helper consumed by follow-up PRs in the EL10 stack.
 pub async fn write_php_ini_dropin(filename: &str, content: &str) {
     let Some((argv, count)) = php_ini_dropin_argv(filename, content) else {
         return;

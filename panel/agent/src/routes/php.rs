@@ -246,7 +246,14 @@ async fn install_version_rpm(
         tracing::info!("PHP {version}: no candidate for {}", skipped.join(" "));
     }
 
-    ensure_fpm_nginx_acl("/etc/php-fpm.d/www.conf").await.map_err(fail)?;
+    ensure_fpm_nginx_acl("/etc/php-fpm.d/www.conf")
+        .await
+        .map_err(fail)?;
+    crate::services::host_env::write_php_ini_dropin(
+        "99-dockpanel-security.ini",
+        "; Managed by DockPanel — suppress X-Powered-By PHP version header\nexpose_php = Off\n",
+    )
+    .await;
 
     let unit = pkg::php_fpm_unit_for(version).await;
     let _ = safe_command("systemctl").args(["enable", &unit]).output().await;
@@ -321,6 +328,11 @@ async fn install_version_remi(
     ensure_fpm_nginx_acl(&format!("/etc/opt/remi/{prefix}/php-fpm.d/www.conf"))
         .await
         .map_err(fail)?;
+    crate::services::host_env::write_php_ini_dropin(
+        "99-dockpanel-security.ini",
+        "; Managed by DockPanel — suppress X-Powered-By PHP version header\nexpose_php = Off\n",
+    )
+    .await;
 
     let _ = safe_command("systemctl")
         .args(["enable", &unit])
@@ -598,8 +610,16 @@ async fn install_version(
         ));
     }
 
-    // Enable and start FPM service
+    crate::services::host_env::write_php_ini_dropin(
+        "99-dockpanel-security.ini",
+        "; Managed by DockPanel — suppress X-Powered-By PHP version header\nexpose_php = Off\n",
+    )
+    .await;
+
+    // Enable and start FPM service, then reload so 99-dockpanel-security.ini
+    // applies even when apt's postinst already started the unit.
     start_fpm(version).await;
+    let _ = crate::services::nginx::reload_php_fpm(version).await;
 
     tracing::info!("PHP {version} installed and started");
 

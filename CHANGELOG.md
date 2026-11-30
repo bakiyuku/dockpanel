@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed: Postfix SMTPS (465), webmail sub_filter_types, DNSBL refusal handling, RHEL mail docs, and Nginx/PHP version-disclosure hardening
+
+- **Postfix SMTPS port 465 (`panel/agent/src/routes/mail.rs`, `panel/agent/src/main.rs`).** Extracted
+  `ensure_submission_and_submissions_master_cf()` with exact first-token checks (fixing the
+  `starts_with("submission")` collision with `"submissions"`), configuring unchrooted `submission` (587) and
+  numeric `465` (`smtpd_tls_wrappermode=yes`, `smtpd_reject_unlisted_recipient=no`) in one pass, and added
+  an agent startup heal `heal_postfix_submissions()` (validated with `postfix check` before reload) so
+  existing DockPanel mail servers receive port 465 on upgrade.
+- **Webmail Nginx `sub_filter_types` warning (`panel/agent/src/routes/mail.rs`).** Removed redundant
+  `text/html` from `sub_filter_types` in `webmail_nginx_block()` (`text/html` is already filtered by default).
+- **Mail DNSBL check (`panel/backend/src/routes/mail.rs`, `panel/frontend/src/pages/Mail.tsx`).** Removed
+  retired `dnsbl.sorbs.net` / `spam.dnsbl.sorbs.net` zones, classified `127.255.255.0/24` as
+  `DnsblOutcome::Refused` (`refused: true`, `reason: "open_resolver_blocked"`), and updated the Mail UI to
+  distinguish refused open-resolver queries from unreachable zones.
+- **Nginx & PHP version-disclosure hardening (`services/nginx.rs`, `routes/mail.rs`, `routes/php.rs`,
+  `routes/service_installer.rs`, templates, `scripts/setup.sh`, `scripts/update.sh`).** Added a global
+  `/etc/nginx/conf.d/00-dockpanel-hardening.conf` drop-in (`server_tokens off;`, `fastcgi_hide_header
+  X-Powered-By;`, `proxy_hide_header X-Powered-By;`) managed at agent startup (with `nginx -t` rollback)
+  and mirrored in `setup.sh`/`update.sh`; added defense-in-depth `server_tokens off;` and `X-Powered-By`
+  hiding across site/webmail/frontend Nginx configs; and wrote `99-dockpanel-security.ini` (`expose_php = Off`)
+  across all PHP install paths via shared `host_env::write_php_ini_dropin` (mirrored in `setup.sh`/`update.sh`).
+- **RHEL-family mail documentation (`README.md`, `docs/getting-started.md`, `docs/testing.md`).** Updated
+  stale RHEL mail-refusal claims to reflect that the mail server works on the RHEL family while UFW refuses
+  on firewalld hosts by design.
+
 ### Fixed: EL10 PowerDNS config/SELinux/schema paths and PHP/Laravel/WordPress ownership, FPM ACLs, and SELinux contexts
 
 - **PowerDNS on RPM/EL10 (`service_installer.rs`, `host_env.rs`).** PowerDNS on RPM distros reads
