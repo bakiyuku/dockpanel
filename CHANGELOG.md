@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed: EL10 Postfix LMDB maps, SELinux mail contexts, and cross-distro SMTP relay
+
+- **Postfix map type and submission chroot on EL10.** Postfix on EL10 dropped Berkeley DB (`hash:`) in favour of
+  `lmdb:`. The mail installer, sender-login enforcement, and SMTP relay now query `postconf -h default_database_type`
+  (healing existing `virtual_mailbox_maps` / `virtual_alias_maps` via `postconf -e`), clean up both `.db` and `.lmdb`
+  `sasl_passwd` maps on relay removal, resolve the system CA bundle dynamically, and configure the `submission` service
+  unchrooted (`n`).
+- **Postfix runtime directory and SELinux relabelling.** `mail_install` now creates `/var/lib/postfix` owned by
+  `postfix:postfix` unsandboxed and restores SELinux labels across `/etc/postfix`, `/var/spool/postfix`,
+  `/var/lib/postfix`, and `/etc/dovecot` via a new shared `services::host_env` module (which also backs `/var/vmail`
+  `mail_spool_t` labelling).
+- **Cross-distro msmtp SMTP relay.** `services::smtp` now installs `msmtp` with `apt-get`, `dnf`, or `yum`, resolves
+  `tls_trust_file` from the host CA bundle, writes `99-msmtp.ini` across Debian, RPM, and Remi SCL PHP ini directories
+  unsandboxed (gated on `php.ini` existence), and assigns `/var/log/msmtp.log` to the host web/PHP group (`www-data`,
+  `apache`, or `nginx`).
+
 ### Fixed — a certificate could leave a PHP site answering 502
 
 The certificate re-render wrote the PHP socket the panel uses to name a version, not the one that exists on the
