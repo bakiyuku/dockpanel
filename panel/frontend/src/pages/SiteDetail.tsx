@@ -245,6 +245,11 @@ export default function SiteDetail() {
   // WAF
   const [wafToggling, setWafToggling] = useState(false);
   const [wafMsg, setWafMsg] = useState("");
+  const [wafHostStatus, setWafHostStatus] = useState<{
+    installed: boolean;
+    available: boolean;
+    unavailable_reason?: string | null;
+  } | null>(null);
 
   // Security Headers (CSP)
   const [cspPolicy, setCspPolicy] = useState("");
@@ -418,6 +423,17 @@ export default function SiteDetail() {
     }
     loadSslProvenance();
   }, [site?.ssl_enabled, site?.domain, loadSslProvenance]);
+
+  useEffect(() => {
+    if (site?.status !== "active") {
+      setWafHostStatus(null);
+      return;
+    }
+    api
+      .get<{ installed: boolean; available: boolean; unavailable_reason?: string | null }>(`/sites/${id}/waf`)
+      .then(setWafHostStatus)
+      .catch(() => setWafHostStatus(null));
+  }, [id, site?.status]);
 
   // Composite score augmenting the plain up/down Health Check button above —
   // computed server-side from SSL expiry + backup freshness + monitor uptime,
@@ -1849,7 +1865,13 @@ export default function SiteDetail() {
               <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium ${
                 site.waf_enabled ? "bg-rust-500/10 text-rust-400" : "bg-dark-700 text-dark-300"
               }`}>
-                {site.waf_enabled ? "Active" : "Off"}
+                {site.waf_enabled
+                  ? "Active"
+                  : wafHostStatus && !wafHostStatus.installed && !wafHostStatus.available
+                    ? "Unavailable"
+                    : wafHostStatus && !wafHostStatus.installed
+                      ? "Not Installed"
+                      : "Off"}
               </span>
             </div>
           </div>
@@ -1857,9 +1879,16 @@ export default function SiteDetail() {
             <p className="text-sm text-dark-200">
               ModSecurity WAF with OWASP Core Rule Set. Protects against SQL injection, XSS, RCE, and other OWASP Top 10 attacks. Start in Detection mode to monitor without blocking.
             </p>
+            {!site.waf_enabled && wafHostStatus && !wafHostStatus.installed && (
+              <div className="px-3.5 py-2.5 rounded-lg bg-dark-900 border border-dark-600 text-xs text-dark-200">
+                {wafHostStatus.available
+                  ? "WAF (ModSecurity) is not installed on this server yet. Install it under Settings → Services first."
+                  : (wafHostStatus.unavailable_reason || "WAF (ModSecurity) is not available on this server's OS.")}
+              </div>
+            )}
             <div className="flex items-center gap-3 flex-wrap">
               <button
-                disabled={wafToggling}
+                disabled={wafToggling || (!site.waf_enabled && (!wafHostStatus || !wafHostStatus.installed))}
                 onClick={async () => {
                   setWafToggling(true);
                   setWafMsg("");

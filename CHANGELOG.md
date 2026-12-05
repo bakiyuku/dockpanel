@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — WAF (ModSecurity) availability reporting and UI gating on distros without `nginx-mod-modsecurity`
+
+- **Agent (`panel/agent/src/routes/service_installer.rs`)**: `GET /services/install-status` now probes `pkg::available("libnginx-mod-http-modsecurity")` (mapped to `nginx-mod-modsecurity` on RPM) and exposes `waf.available` and `waf.unavailable_reason` (e.g. on EL10 / AlmaLinux 10 where only Apache's `mod_security` 2.9 exists in repos). `POST /services/install/waf` refuses with HTTP `501` and the same explanation instead of a raw package manager error.
+- **Backend (`panel/backend/src/routes/sites.rs`, `routes/mod.rs`)**: added owner-scoped `GET /api/sites/{id}/waf` (`SITE_FOR_CALLER_ALL` + `agent_for_site_server`) so both admins and clients see the site host's WAF install/availability status without exposing admin-only service status.
+- **Frontend (`Settings.tsx`, `SiteDetail.tsx`)**: Settings → Services displays an `Unavailable` badge and reason instead of an `Install` button when `waf.available` is `false`; SiteDetail disables `Enable WAF` and shows whether ModSecurity is not installed or unavailable on the host OS. Pin: `tests/waf-availability-and-ui-gating-pin-e2e.sh`.
+
 ### Fixed — a certificate could leave a PHP site answering 502
 
 The certificate re-render wrote the PHP socket the panel uses to name a version, not the one that exists on the

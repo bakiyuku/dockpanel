@@ -141,6 +141,7 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
     let waf_installed = std::path::Path::new("/etc/modsecurity/modsecurity.conf").exists()
         && (is_installed("libmodsecurity3").await
             || is_installed("libmodsecurity3t64").await);
+    let (waf_available, waf_unavailable_reason) = waf_availability(waf_installed).await;
 
     let cloudflared_installed = which("cloudflared").await;
     let cloudflared_running = is_active("cloudflared").await;
@@ -157,7 +158,11 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
         "redis": { "installed": redis_installed, "running": redis_running },
         "nodejs": { "installed": nodejs_installed },
         "composer": { "installed": composer_installed },
-        "waf": { "installed": waf_installed },
+        "waf": {
+            "installed": waf_installed,
+            "available": waf_available,
+            "unavailable_reason": waf_unavailable_reason,
+        },
         "cloudflared": { "installed": cloudflared_installed, "running": cloudflared_running },
         "sshpass": { "installed": sshpass_installed },
     })))
@@ -1301,6 +1306,31 @@ async fn detect_php_version() -> Option<String> {
 
 // ── WAF (ModSecurity3 + OWASP CRS) installer ───────────────────────
 
+fn waf_unavailable_reason_for(pkg_mgr: crate::services::pkg::PkgMgr) -> &'static str {
+    match pkg_mgr {
+        crate::services::pkg::PkgMgr::Rpm => {
+            "nginx-mod-modsecurity (ModSecurity v3 for Nginx) is not available in this OS's repositories."
+        }
+        _ => {
+            "libnginx-mod-http-modsecurity (ModSecurity v3 for Nginx) is not available in this OS's repositories."
+        }
+    }
+}
+
+async fn waf_availability(waf_installed: bool) -> (bool, Option<String>) {
+    if waf_installed {
+        return (true, None);
+    }
+    if let Some(why) = crate::services::pkg::no_installer_reason("Installing the WAF").await {
+        return (false, Some(why));
+    }
+    if crate::services::pkg::available("libnginx-mod-http-modsecurity").await {
+        return (true, None);
+    }
+    let mgr = crate::services::pkg::manager().await;
+    (false, Some(waf_unavailable_reason_for(mgr).to_string()))
+}
+
 async fn install_waf() -> Result<Json<serde_json::Value>, ApiErr> {
     use crate::services::pkg;
 
@@ -1315,6 +1345,13 @@ async fn install_waf() -> Result<Json<serde_json::Value>, ApiErr> {
     // is why passing both here is correct on either family rather than a
     // duplicate. (Only one of the two was translated before s266.)
     pkg::refresh_index().await;
+    if !pkg::available("libnginx-mod-http-modsecurity").await {
+        let mgr = pkg::manager().await;
+        return Err(err(
+            StatusCode::NOT_IMPLEMENTED,
+            waf_unavailable_reason_for(mgr),
+        ));
+    }
     pkg::install(&["libmodsecurity3", "libnginx-mod-http-modsecurity"])
         .await
         .map_err(|e| {
@@ -1712,4 +1749,18 @@ async fn detect_available_php() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod waf_availability_tests {
+    use super::*;
+    use crate::services::pkg::PkgMgr;
+
+    #[test]
+    fn waf_unavailable_reason_names_family_specific_nginx_module() {
+        let rpm = waf_unavailable_reason_for(PkgMgr::Rpm);
+        let apt = waf_unavailable_reason_for(PkgMgr::Dpkg);
+        assert!(rpm.contains("nginx-mod-modsecurity"), "got: {rpm}");
+        assert!(apt.contains("libnginx-mod-http-modsecurity"), "got: {apt}");
+    }
 }
