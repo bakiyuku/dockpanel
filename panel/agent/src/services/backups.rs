@@ -346,6 +346,162 @@ fn backup_dir(domain: &str) -> PathBuf {
     backups_root().join(domain)
 }
 
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+fn is_sqlite_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    f.read_exact(&mut buf).is_ok() && &buf == SQLITE_MAGIC
+}
+
+/// Find live SQLite databases inside a site webroot so they can be snapshotted
+/// consistently with `sqlite3 .backup` before `tar` archives the tree.
+fn find_sqlite_files(site_root: &Path) -> Vec<PathBuf> {
+    fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 5 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if meta.is_dir() {
+                if matches!(name_str.as_ref(), ".git" | "node_modules" | "vendor") {
+                    continue;
+                }
+                walk(root, &path, depth + 1, out);
+            } else if meta.is_file() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if matches!(ext.as_deref(), Some("sqlite" | "sqlite3"))
+                    && is_sqlite_file(&path)
+                    && let Ok(rel) = path.strip_prefix(root)
+                {
+                    let rel_str = rel.to_string_lossy();
+                    // Skip paths with sqlite3 quote/control chars or GNU tar glob chars
+                    // so `--exclude` never matches unrelated files.
+                    if !rel_str.contains(['\'', '\0', '\r', '\n', '*', '?', '[']) {
+                        out.push(rel.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(site_root, site_root, 0, &mut out);
+    out.sort();
+    out
+}
+
+/// Stage consistent online snapshots of every live SQLite DB under `site_root`.
+/// Falls back gracefully if `sqlite3` is unavailable on the host.
+async fn stage_sqlite_snapshots(site_root: &Path, tag: &str) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let rels = find_sqlite_files(site_root);
+    if rels.is_empty() {
+        return None;
+    }
+
+    let stage_dir = match make_staging(&format!("{tag}-sqlite")) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("SQLite backup staging unavailable ({e}); falling back to direct tar");
+            return None;
+        }
+    };
+
+    let mut snapshotted = Vec::new();
+    for rel in rels {
+        let src_path = site_root.join(&rel);
+        let dst_path = stage_dir.join(&rel);
+        if let Some(parent) = dst_path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!("SQLite snapshot mkdir failed for {}: {e}", rel.display());
+            continue;
+        }
+        let (Some(src_str), Some(dst_str)) = (src_path.to_str(), dst_path.to_str()) else {
+            continue;
+        };
+        if dst_str.contains(['\'', '\0', '\r', '\n']) {
+            continue;
+        }
+        let backup_cmd = format!(".backup '{dst_str}'");
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            safe_command("sqlite3")
+                .args(["-cmd", ".timeout 5000", src_str, &backup_cmd])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        match res {
+            Ok(Ok(out)) if out.status.success() && dst_path.exists() => {
+                snapshotted.push(rel);
+            }
+            Ok(Ok(out)) => {
+                tracing::warn!(
+                    "SQLite online snapshot failed for {} (exit {:?}): {}",
+                    rel.display(),
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("sqlite3 unavailable for {}: {e}", rel.display());
+                break;
+            }
+            Err(_) => {
+                tracing::warn!("SQLite online snapshot timed out for {}", rel.display());
+            }
+        }
+    }
+
+    if snapshotted.is_empty() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        None
+    } else {
+        Some((stage_dir, snapshotted))
+    }
+}
+
+/// GNU `tar` exits 1 ("Some files differ") when a live site writes a log,
+/// session, or directory entry during archival, while exit >= 2 is fatal.
+/// Accept exit 1 ONLY when every stderr line is a known live-file warning.
+fn is_benign_tar_exit_one(status: std::process::ExitStatus, stderr: &str) -> bool {
+    if status.code() != Some(1) {
+        return false;
+    }
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return false;
+    }
+    lines.iter().all(|line| {
+        line.contains("file changed as we read it")
+            || line.contains("file removed before we read it")
+            || line.contains("File shrank by")
+            || line.contains("socket ignored")
+    })
+}
+
 /// Create a backup of the site's webroot, plus a dump of each database the panel
 /// passes in.
 ///
@@ -427,47 +583,222 @@ pub async fn create_backup(domain: &str, databases: &[DbSpec]) -> Result<BackupI
         }
     }
 
-    let mut tar_args: Vec<String> = vec![
-        "czf".into(),
-        filepath_str.into(),
-        "-C".into(),
-        site_root_str.into(),
-        ".".into(),
-    ];
-    if let Some(stage) = &staging {
-        let stage_str = stage
+    // Stage consistent online snapshots for any live SQLite databases in the
+    // webroot so `tar` never archives a half-written DB file mid-transaction.
+    let sqlite_staging =
+        stage_sqlite_snapshots(&site_root, &format!("{domain}-{timestamp}")).await;
+
+    if let Some((sqlite_stage, sqlite_rels)) = sqlite_staging {
+        let tmp_tar = dest_dir.join(format!(".{filename}.tmp.tar"));
+        let tmp_tar_gz = dest_dir.join(format!(".{filename}.tmp.tar.gz"));
+        let tmp_tar_str = tmp_tar
             .to_str()
-            .ok_or_else(|| "Invalid staging path encoding".to_string())?;
-        tar_args.push("-C".into());
-        tar_args.push(stage_str.into());
-        tar_args.push(PAYLOAD_DIR.into());
-    }
+            .ok_or_else(|| "Invalid temp tar path encoding".to_string())?;
+        let sqlite_stage_str = sqlite_stage
+            .to_str()
+            .ok_or_else(|| "Invalid sqlite staging path encoding".to_string())?;
 
-    let tar_result = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        // safe_command sets no kill_on_drop, so a timed-out (dropped) future
-        // would otherwise leave `tar` running in the background against the
-        // staged plaintext copy below — see git_build.rs/deploy.rs's fetch
-        // fixes and database.rs:317, migration.rs:91, database_backup.rs:424,
-        // security_scanner.rs:633 for the same fix elsewhere in this crate.
-        safe_command("tar").args(&tar_args).kill_on_drop(true).output(),
-    )
-    .await;
+        let mut pass1_args: Vec<String> = vec!["cf".into(), tmp_tar_str.into()];
+        for rel in &sqlite_rels {
+            let rel_s = rel.to_string_lossy();
+            pass1_args.push(format!("--exclude=./{rel_s}"));
+            pass1_args.push(format!("--exclude=./{rel_s}-wal"));
+            pass1_args.push(format!("--exclude=./{rel_s}-shm"));
+            pass1_args.push(format!("--exclude=./{rel_s}-journal"));
+        }
+        pass1_args.push("-C".into());
+        pass1_args.push(site_root_str.into());
+        pass1_args.push(".".into());
+        if let Some(stage) = &staging {
+            let stage_str = stage
+                .to_str()
+                .ok_or_else(|| "Invalid staging path encoding".to_string())?;
+            pass1_args.push("-C".into());
+            pass1_args.push(stage_str.into());
+            pass1_args.push(PAYLOAD_DIR.into());
+        }
 
-    // The staged dumps are a full plaintext copy of the site's data — remove
-    // them whatever happened to tar.
-    if let Some(stage) = &staging {
-        let _ = std::fs::remove_dir_all(stage);
-    }
+        let pass1_res = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            safe_command("tar")
+                .args(&pass1_args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
 
-    let output = tar_result
-        .map_err(|_| "Backup timed out (5 minutes)".to_string())?
-        .map_err(|e| format!("Failed to run tar: {e}"))?;
+        if let Some(stage) = &staging {
+            let _ = std::fs::remove_dir_all(stage);
+        }
 
-    if !output.status.success() {
+        let pass1_out = match pass1_res {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&sqlite_stage);
+                let _ = std::fs::remove_file(&tmp_tar);
+                return Err(format!("Failed to run tar: {e}"));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&sqlite_stage);
+                let _ = std::fs::remove_file(&tmp_tar);
+                return Err("Backup timed out (5 minutes)".to_string());
+            }
+        };
+
+        let pass1_stderr = String::from_utf8_lossy(&pass1_out.stderr);
+        let pass1_ok = pass1_out.status.success()
+            || (is_benign_tar_exit_one(pass1_out.status, &pass1_stderr)
+                && std::fs::metadata(&tmp_tar)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false));
+        if !pass1_ok {
+            let _ = std::fs::remove_dir_all(&sqlite_stage);
+            let _ = std::fs::remove_file(&tmp_tar);
+            return Err(format!("Backup failed: {pass1_stderr}"));
+        }
+        if !pass1_out.status.success() {
+            tracing::warn!(
+                "Backup for {domain}: tar completed with exit 1 (live files changed during archival): {}",
+                pass1_stderr.trim()
+            );
+        }
+
+        let mut pass2_args: Vec<String> = vec![
+            "rf".into(),
+            tmp_tar_str.into(),
+            "-C".into(),
+            sqlite_stage_str.into(),
+        ];
+        for rel in &sqlite_rels {
+            pass2_args.push(format!("./{}", rel.to_string_lossy()));
+        }
+
+        let pass2_res = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            safe_command("tar")
+                .args(&pass2_args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+
+        let _ = std::fs::remove_dir_all(&sqlite_stage);
+
+        let pass2_out = match pass2_res {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_file(&tmp_tar);
+                return Err(format!("Failed to append SQLite snapshots to tar: {e}"));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp_tar);
+                return Err("Appending SQLite snapshots timed out".to_string());
+            }
+        };
+        if !pass2_out.status.success() {
+            let stderr = String::from_utf8_lossy(&pass2_out.stderr);
+            let _ = std::fs::remove_file(&tmp_tar);
+            return Err(format!(
+                "Backup failed while appending SQLite snapshots: {stderr}"
+            ));
+        }
+
+        let gzip_res = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            safe_command("gzip")
+                .args(["-f", tmp_tar_str])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        let gzip_out = match gzip_res {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_file(&tmp_tar);
+                let _ = std::fs::remove_file(&tmp_tar_gz);
+                return Err(format!("Failed to run gzip: {e}"));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp_tar);
+                let _ = std::fs::remove_file(&tmp_tar_gz);
+                return Err("Backup compression timed out".to_string());
+            }
+        };
+        if !gzip_out.status.success() {
+            let stderr = String::from_utf8_lossy(&gzip_out.stderr);
+            let _ = std::fs::remove_file(&tmp_tar);
+            let _ = std::fs::remove_file(&tmp_tar_gz);
+            return Err(format!("Backup compression failed: {stderr}"));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_tar_gz, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_tar_gz, &filepath).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_tar_gz);
+            format!("Failed to finalize backup archive: {e}")
+        })?;
+    } else {
+        let mut tar_args: Vec<String> = vec![
+            "czf".into(),
+            filepath_str.into(),
+            "-C".into(),
+            site_root_str.into(),
+            ".".into(),
+        ];
+        if let Some(stage) = &staging {
+            let stage_str = stage
+                .to_str()
+                .ok_or_else(|| "Invalid staging path encoding".to_string())?;
+            tar_args.push("-C".into());
+            tar_args.push(stage_str.into());
+            tar_args.push(PAYLOAD_DIR.into());
+        }
+
+        let tar_result = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            // safe_command sets no kill_on_drop, so a timed-out (dropped) future
+            // would otherwise leave `tar` running in the background against the
+            // staged plaintext copy below — see git_build.rs/deploy.rs's fetch
+            // fixes and database.rs:317, migration.rs:91, database_backup.rs:424,
+            // security_scanner.rs:633 for the same fix elsewhere in this crate.
+            safe_command("tar").args(&tar_args).kill_on_drop(true).output(),
+        )
+        .await;
+
+        // The staged dumps are a full plaintext copy of the site's data — remove
+        // them whatever happened to tar.
+        if let Some(stage) = &staging {
+            let _ = std::fs::remove_dir_all(stage);
+        }
+
+        let output = tar_result
+            .map_err(|_| "Backup timed out (5 minutes)".to_string())?
+            .map_err(|e| format!("Failed to run tar: {e}"))?;
+
         let stderr = String::from_utf8_lossy(&output.stderr);
-        std::fs::remove_file(&filepath).ok();
-        return Err(format!("Backup failed: {stderr}"));
+        let tar_ok = output.status.success()
+            || (is_benign_tar_exit_one(output.status, &stderr)
+                && std::fs::metadata(&filepath)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false));
+        if !tar_ok {
+            std::fs::remove_file(&filepath).ok();
+            return Err(format!("Backup failed: {stderr}"));
+        }
+        if !output.status.success() {
+            tracing::warn!(
+                "Backup for {domain}: tar completed with exit 1 (live files changed during archival): {}",
+                stderr.trim()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&filepath, std::fs::Permissions::from_mode(0o600));
+        }
     }
 
     let meta = std::fs::metadata(&filepath)
@@ -1230,6 +1561,51 @@ mod db_payload_tests {
         assert!(!r.ok(), "files restored + database failed is a FAILURE");
         let r2 = RestoreReport { files_restored: false, ..Default::default() };
         assert!(!r2.ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn benign_tar_exit_one_accepts_live_changes_and_rejects_fatal_errors() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit1 = std::process::ExitStatus::from_raw(1 << 8);
+        let exit2 = std::process::ExitStatus::from_raw(2 << 8);
+
+        assert!(is_benign_tar_exit_one(
+            exit1,
+            "tar: ./database/database.sqlite: file changed as we read it\ntar: ./database: file changed as we read it\n"
+        ));
+        assert!(is_benign_tar_exit_one(
+            exit1,
+            "tar: ./storage/sessions/abc: file removed before we read it\n"
+        ));
+        assert!(!is_benign_tar_exit_one(exit1, ""));
+        assert!(!is_benign_tar_exit_one(
+            exit2,
+            "tar: ./database: file changed as we read it\n"
+        ));
+        assert!(!is_benign_tar_exit_one(
+            exit1,
+            "tar: ./database: file changed as we read it\ntar: ./secret: Cannot open: Permission denied\n"
+        ));
+    }
+
+    #[test]
+    fn find_sqlite_files_detects_real_sqlite_and_skips_fakes_vendor_and_globs() {
+        let root = std::env::temp_dir().join(format!("dp-sqlite-scan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("database")).unwrap();
+        std::fs::create_dir_all(root.join("vendor/pkg")).unwrap();
+
+        let mut real_header = SQLITE_MAGIC.to_vec();
+        real_header.extend_from_slice(&[0u8; 32]);
+        std::fs::write(root.join("database/database.sqlite"), &real_header).unwrap();
+        std::fs::write(root.join("database/not-a-db.sqlite"), b"plain text").unwrap();
+        std::fs::write(root.join("database/bad[glob].sqlite"), &real_header).unwrap();
+        std::fs::write(root.join("vendor/pkg/test.sqlite"), &real_header).unwrap();
+
+        let found = find_sqlite_files(&root);
+        assert_eq!(found, vec![PathBuf::from("database/database.sqlite")]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — live-site backups failing with GNU `tar` exit 1 and inconsistent SQLite archives
+
+- **`create_backup` (`panel/agent/src/services/backups.rs`)**: detects real SQLite databases in the site webroot (verifying the `SQLite format 3\0` header, skipping `.git`, `node_modules`, and `vendor`), stages consistent online copies via `sqlite3 -cmd ".timeout 5000" ... ".backup '...'"`, excludes the live `.sqlite` / `-wal` / `-shm` / `-journal` files during pass 1, and appends the consistent snapshots at their original relative paths before gzipping (`0600`). Also accepts GNU `tar` exit code `1` (with a `WARN` log) when every stderr line is a known live-file change warning (`file changed as we read it`, `file removed before we read it`, `File shrank by`, `socket ignored`) and a non-empty archive was written, while continuing to fail hard on exit code `>= 2` or any read/permission/disk error. Pin: `tests/backup-live-sqlite-and-tar-exit1-pin-e2e.sh`.
+
 ### Fixed — a certificate could leave a PHP site answering 502
 
 The certificate re-render wrote the PHP socket the panel uses to name a version, not the one that exists on the
